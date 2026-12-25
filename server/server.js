@@ -76,14 +76,34 @@ const CSP_HEADERS = {
     'Expires': '0'
 };
 
+// 🔒 Whitelist origin'ов. Звёздочка поддерживается только как ЕДИНСТВЕННЫЙ
+// символ subdomain'а (https://*.github.io), остальная часть экранируется —
+// иначе '.' трактовался бы как regex-wildcard и пропускал поддомены-обманки.
 const ALLOWED_ORIGINS = [
     'http://localhost:8000',
     'http://localhost:3000',
     'http://localhost:5500',
-    'https://dv1st.github.io',
-    'https://client-messenger-production.up.railway.app',
-    'https://*.github.io'
+    'https://*.github.io' // любой GitHub Pages репозиторий (фронтенд статичен)
 ];
+
+// 🔒 Строгий логин: только буквы/цифры/подчёркивание (без пробелов и спецсимволов)
+const USERNAME_REGEX = /^[A-Za-z0-9_]{3,20}$/;
+
+/**
+ * Constant-time сравнение строк (защита от timing-атак на хеши паролей/коды)
+ */
+function safeEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a);
+    const bufB = Buffer.from(b);
+    if (bufA.length !== bufB.length) {
+        // Всё равно выполняем сравнение фиксированной длины, чтобы не
+        // раскрывать длину через время выполнения
+        crypto.timingSafeEqual(bufA, Buffer.alloc(bufA.length));
+        return false;
+    }
+    return crypto.timingSafeEqual(bufA, bufB);
+}
 
 // 🔒 Разрешённые MIME-типы для файлов
 const ALLOWED_MIME_TYPES = new Set([
@@ -305,18 +325,23 @@ const server = http.createServer((req, res) => {
  * @returns {boolean} - Разрешён ли origin
  */
 function isOriginAllowed(origin) {
-    if (!origin) return false;
-    
+    if (!origin || typeof origin !== 'string') return false;
+
     for (const allowed of ALLOWED_ORIGINS) {
-        if (allowed.includes('*')) {
-            // Wildcard проверка: https://*.github.io → https://dv1st.github.io
-            const pattern = allowed.replace('.', '\\.').replace('*', '[^.]+');
-            const regex = new RegExp(`^${pattern}$`);
-            if (regex.test(origin)) {
-                return true;
+        if (allowed === origin) return true;
+
+        if (allowed.startsWith('https://*.')) {
+            // Безопасный wildcard: заменяется ТОЛЬКО subdomain, схема и домен
+            // проверяются буквально (без regex-экранирования — обход через
+            // спецсимволы в hostname невозможен).
+            const suffix = allowed.slice('https://*.'.length); // напр. 'github.io'
+            if (origin.startsWith('https://') && origin.endsWith('.' + suffix)) {
+                const sub = origin.slice('https://'.length, -(suffix.length + 1));
+                // Поддомен: только валидные DNS-метки, без '/', ':' и пустых частей
+                if (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i.test(sub)) {
+                    return true;
+                }
             }
-        } else if (allowed === origin) {
-            return true;
         }
     }
     return false;
@@ -324,13 +349,21 @@ function isOriginAllowed(origin) {
 
 const wss = new WebSocket.Server({
     server,
+    // 🔒 Ограничение размера входящего фрейма (защита от OOM-атак)
+    maxPayload: 2 * 1024 * 1024, // 2 MiB
     verifyClient: (info, callback) => {
         const origin = info.origin || info.req.headers.origin;
-        // 🔒 В production проверяем origin (можно отключить для отладки)
-        const DEBUG_DISABLE_CORS = false; // Установить true для отладки
-        if (process.env.NODE_ENV === 'production' && !DEBUG_DISABLE_CORS && !isOriginAllowed(origin)) {
-            console.warn(`🚫 Blocked origin: ${origin}`);
-            return callback(false, 403);
+        // 🔒 В production проверяем origin. В dev (NODE_ENV !== 'production')
+        // разрешаем localhost — GitHub Pages всё равно проходит по whitelist.
+        const isProduction = process.env.NODE_ENV === 'production';
+        if (!isOriginAllowed(origin)) {
+            // В dev-режиме допускаем подключения без Origin / с localhost
+            // (curl, локальные тесты), но НЕ произвольные внешние сайты.
+            const isLocalhost = origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+            if (isProduction || (origin && !isLocalhost)) {
+                console.warn(`🚫 Blocked origin: ${origin}`);
+                return callback(false, 403);
+            }
         }
         callback(true);
     }
@@ -339,6 +372,10 @@ const wss = new WebSocket.Server({
 // ============================================================================
 // 🔒 Rate Limiting
 // ============================================================================
+// 🔒 Отдельный, более строгий лимит для попыток входа/регистрации
+const AUTH_RATE_LIMIT_MAX = Number(process.env.AUTH_RATE_LIMIT_MAX || 8);
+const loginAttemptsMap = new Map(); // ip → { count, resetTime }
+
 function checkRateLimit(ip) {
     const now = Date.now();
     const record = rateLimitMap.get(ip);
@@ -349,6 +386,25 @@ function checkRateLimit(ip) {
     }
 
     if (record.count >= RATE_LIMIT_MAX) return false;
+    record.count++;
+    return true;
+}
+
+/**
+ * Проверка лимита попыток авторизации (защита от перебора паролей)
+ * @param {string} ip
+ * @returns {boolean} true — попытка разрешена
+ */
+function checkAuthRateLimit(ip) {
+    const now = Date.now();
+    const record = loginAttemptsMap.get(ip);
+
+    if (!record || now > record.resetTime) {
+        loginAttemptsMap.set(ip, { count: 1, resetTime: now + RATE_LIMIT_WINDOW });
+        return true;
+    }
+
+    if (record.count >= AUTH_RATE_LIMIT_MAX) return false;
     record.count++;
     return true;
 }
@@ -603,6 +659,14 @@ function generateQRCodeSVG(username, secret) {
 // ============================================================================
 function cleanupSessions() {
     const now = Date.now();
+
+    // 🔒 Очистка устаревших записей rate-limit (защита от утечки памяти)
+    for (const [ip, record] of rateLimitMap.entries()) {
+        if (now > record.resetTime) rateLimitMap.delete(ip);
+    }
+    for (const [ip, record] of loginAttemptsMap.entries()) {
+        if (now > record.resetTime) loginAttemptsMap.delete(ip);
+    }
 
     // Истёкшие сессии
     for (const [tokenId, session] of sessions.entries()) {
