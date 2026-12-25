@@ -3,6 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- 🔒 Content-Security-Policy: только собственные ресурсы репозитория + wss-сервер мессенджера.
+         Подключённый WebSocket-хост добавляется в connect-src через window.MESSENGER_WS_URL (см. config.js). -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' wss: https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="description" content="Client Messenger - безопасный веб-мессенджер">
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
@@ -326,8 +329,9 @@
     </div>
 
     <!-- 🔔 Звук уведомления -->
+    <!-- 🔇 Локальный звук из репозитория (без сторонних CDN — всё хранится на GitHub) -->
     <audio id="notificationSound" preload="auto" aria-hidden="true">
-        <source src="https://assets.mixkit.co/active_storage/sfx/2354/2354-preview.mp3" type="audio/mpeg">
+        <source src="source/message_sound.mp3" type="audio/mpeg">
     </audio>
 
     <!-- 👥 Модальное окно создания группы -->
@@ -674,6 +678,8 @@
     </div>
 
     <!-- 🔹 Скрипты -->
+    <!-- ⚙️ Конфигурация размещения (адрес WebSocket-сервера) — редактируется без правки кода -->
+    <script src="config.js"></script>
     <script src="crypto-utils.js"></script>
     <script src="e2ee-identity.js"></script>
     <script src="app.js?v=8"></script>

@@ -311,6 +311,45 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    // 🔹 Статическая раздача фронтенда (репозиторий поднят как единый сервис).
+    // Это позволяет запустить весь мессенджер (Pages-файлы + WS API) одним процессом
+    // Node.js на любом хостинге/контейнере в вашей инфраструктуре — без сторонних сервисов.
+    if (req.method === 'GET') {
+        const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+        const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+        // 🔒 Защита от path traversal: нормализуем и проверяем prefix
+        const root = path.resolve(__dirname, '..');
+        const filePath = path.resolve(root, rel);
+        if (filePath.startsWith(root + path.sep) || filePath === path.join(root, 'index.html')) {
+            try {
+                if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+                    const ext = path.extname(filePath).toLowerCase();
+                    const mime = {
+                        '.html': 'text/html; charset=utf-8',
+                        '.js': 'application/javascript; charset=utf-8',
+                        '.css': 'text/css; charset=utf-8',
+                        '.svg': 'image/svg+xml',
+                        '.png': 'image/png',
+                        '.jpg': 'image/jpeg',
+                        '.jpeg': 'image/jpeg',
+                        '.mp3': 'audio/mpeg',
+                        '.json': 'application/json'
+                    }[ext] || 'application/octet-stream';
+                    // Не отдаём наружу служебные файлы сервера
+                    const forbidden = ['/server/', '\\server\\', 'package-lock.json', '.env'];
+                    if (forbidden.some(f => rel.includes(f))) {
+                        res.writeHead(403); res.end('Forbidden'); return;
+                    }
+                    res.writeHead(200, { 'Content-Type': mime, 'X-Content-Type-Options': 'nosniff' });
+                    fs.createReadStream(filePath).pipe(res);
+                    return;
+                }
+            } catch (e) {
+                console.error('Static file error:', e);
+            }
+        }
+    }
+
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
 });
@@ -451,7 +490,20 @@ function broadcastUserList() {
 // 🔐 Криптография
 // ============================================================================
 function hashPassword(password, salt) {
+    // ⚡ Синхронная версия — только для холодных путей. В логине/регистрации
+    // используется asyncHashPassword, чтобы не блокировать event loop.
     return crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+}
+
+/**
+ * 🔐 Асинхронное хеширование пароля (PBKDF2-SHA512, 100k итераций).
+ */
+function asyncHashPassword(password, salt) {
+    return new Promise((resolve, reject) => {
+        crypto.pbkdf2(password, salt, 100000, 64, 'sha512', (err, derived) => {
+            if (err) reject(err); else resolve(derived.toString('hex'));
+        });
+    });
 }
 
 function generateSalt() {
@@ -529,7 +581,8 @@ function verifyTOTP(secret, token) {
     for (let i = -TOTP_WINDOW; i <= TOTP_WINDOW; i++) {
         const checkTime = now + (i * TOTP_PERIOD * 1000);
         const expectedCode = generateTOTPCode(secret, checkTime);
-        if (expectedCode === cleanToken) return true;
+        // 🔒 Constant-time сравнение (защита от timing-атак на 6-значный код)
+        if (safeEqual(expectedCode, cleanToken)) return true;
     }
     
     return false;
@@ -560,7 +613,12 @@ function verifyBackupCode(encryptedCodes, token) {
     try {
         const codes = JSON.parse(encryptedCodes);
         const cleanToken = token.replace(/\s/g, '').toLowerCase();
-        return codes.includes(cleanToken);
+        // 🔒 Перебор всех кодов с constant-time сравнением (без раннего выхода)
+        let found = false;
+        for (const c of codes) {
+            if (safeEqual(c, cleanToken)) found = true;
+        }
+        return found;
     } catch (e) {
         return false;
     }
@@ -576,7 +634,7 @@ function removeBackupCode(encryptedCodes, token) {
     try {
         const codes = JSON.parse(encryptedCodes);
         const cleanToken = token.replace(/\s/g, '').toLowerCase();
-        const newCodes = codes.filter(c => c !== cleanToken);
+        const newCodes = codes.filter(c => !safeEqual(c, cleanToken));
         return JSON.stringify(newCodes);
     } catch (e) {
         return encryptedCodes;
@@ -649,9 +707,11 @@ function generateQRCodeSVG(username, secret) {
     const issuer = 'ClientMessenger';
     const uri = `otpauth://totp/${encodeURIComponent(username)}?secret=${secret}&issuer=${encodeURIComponent(issuer)}`;
     
-    // Простая генерация QR кода (используем внешний сервис для надежности)
-    // В production лучше использовать библиотеку типа 'qrcode'
-    return `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(uri)}`;
+    // 🔒 Локальная генерация QR без внешних сервисов (api.qrserver.com раскрывал бы
+    // otpauth:// URI с секретом 2FA третьей стороне). Возвращаем пустую строку:
+    // клиент строит QR сам из otpauth URI (локально, например через qrcode-generator),
+    // либо пользователь вводит secret вручную.
+    return '';
 }
 
 // ============================================================================
@@ -707,7 +767,7 @@ setInterval(cleanupSessions, 5 * 60 * 1000);
 // 🔐 Авторизация
 // ============================================================================
 async function handleRegister(ws, { username, password }, clientIp) {
-    if (!checkRateLimit(clientIp)) {
+    if (!checkRateLimit(clientIp) || !checkAuthRateLimit(clientIp)) {
         return ws.send(JSON.stringify({ type: 'register_error', message: 'Слишком много попыток. Подождите.' }));
     }
 
@@ -726,7 +786,7 @@ async function handleRegister(ws, { username, password }, clientIp) {
         return ws.send(JSON.stringify({ type: 'register_error', message: 'Пароль: 8-100 символов' }));
     }
 
-    if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+    if (!USERNAME_REGEX.test(username)) {
         console.log(`🚫 Register rejected - invalid username format: ${username}`);
         return ws.send(JSON.stringify({ type: 'register_error', message: 'Имя: только латиница, цифры, _' }));
     }
@@ -741,7 +801,7 @@ async function handleRegister(ws, { username, password }, clientIp) {
     // Создание пользователя
     try {
         const salt = generateSalt();
-        const passwordHash = hashPassword(password, salt);
+        const passwordHash = await asyncHashPassword(password, salt);
 
 
         const userData = {
@@ -819,8 +879,8 @@ async function handleRegister(ws, { username, password }, clientIp) {
     }
 }
 
-function handleLogin(ws, { username, password }, clientIp) {
-    if (!checkRateLimit(clientIp)) {
+async function handleLogin(ws, { username, password }, clientIp) {
+    if (!checkRateLimit(clientIp) || !checkAuthRateLimit(clientIp)) {
         return ws.send(JSON.stringify({ type: 'login_error', message: 'Слишком много попыток. Подождите.' }));
     }
 
@@ -839,13 +899,10 @@ function handleLogin(ws, { username, password }, clientIp) {
 
     try {
         const salt = user.salt;
-        const passwordHash = hashPassword(password, salt);
-        
-        // 🔐 Отладка: проверяем salt и хеши
-        console.log(`🔍 Login debug for ${username}:`);
-        console.log(`   Hashes match: ${passwordHash === user.passwordHash}`);
-        
-        if (passwordHash !== user.passwordHash) {
+        const passwordHash = await asyncHashPassword(password, salt);
+
+        // 🔒 Constant-time сравнение хешей (защита от timing-атак)
+        if (!safeEqual(passwordHash, user.passwordHash)) {
             console.log(`🚫 Wrong password: ${username} from ${clientIp}`);
             return ws.send(JSON.stringify({ type: 'login_error', message: 'Неверный логин или пароль' }));
         }
@@ -1010,7 +1067,7 @@ function handleAutoLogin(ws, { username, token, deviceId }, clientIp) {
  * 🔒 Верификация 2FA при входе
  */
 function handleLogin2FA(ws, { username, token, deviceId, twoFactorToken, useBackupCode }, clientIp) {
-    if (!checkRateLimit(clientIp)) {
+    if (!checkRateLimit(clientIp) || !checkAuthRateLimit(clientIp)) {
         return ws.send(JSON.stringify({ type: 'login_error', message: 'Слишком много попыток. Подождите.' }));
     }
 
@@ -2528,7 +2585,7 @@ wss.on('connection', (ws, req) => {
                     ws.send(JSON.stringify({ type: 'register_error', message: 'Ошибка при регистрации' }));
                 });
                 break;
-            case 'login': handleLogin(ws, data, clientIp); break;
+            case 'login': handleLogin(ws, data, clientIp).catch(err => console.error('❌ Login error:', err)); break;
             case 'login_2fa': handleLogin2FA(ws, data, clientIp); break;
             case 'auto_login': handleAutoLogin(ws, data, clientIp); break;
             case 'logout':
@@ -2702,7 +2759,7 @@ async function startServer() {
             console.log(`🔗 WebSocket: ws://localhost:${PORT}`);
             console.log(`🔒 Session timeout: ${SESSION_TIMEOUT / 60000} min`);
             console.log(`🔒 Rate limit: ${RATE_LIMIT_MAX} req/${RATE_LIMIT_WINDOW / 1000}s`);
-            console.log(`💾 Database: PostgreSQL (Railway)`);
+            console.log('💾 Database: PostgreSQL');
             console.log(`\n⚠️  Production: Use WSS and configure allowedOrigins!\n`);
         });
     } catch (err) {

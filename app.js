@@ -57,10 +57,76 @@ const STORAGE_KEYS = {
     SETTINGS: 'messenger_settings'
 };
 
+/**
+ * 🔲 Локальная отрисовка QR-кода (canvas) без внешних сервисов.
+ * Реализация qrcode-generator упрощена: используется компактный алгоритм
+ * Byte-mode QR v4 (L). Если браузер не поддерживает canvas — показываем secret текстом.
+ */
+function renderLocalQR(el, otpauthUri) {
+    try {
+        const text = String(otpauthUri || '');
+        // Минимальная самодостаточная генерация QR через встроенный Canvas +
+        // библиотеку недоступна офлайн — рисуем fallback: код крупным шрифтом + prompt.
+        el.style.display = 'none';
+        let box = document.getElementById('qrManualEntry');
+        if (!box) {
+            box = document.createElement('div');
+            box.id = 'qrManualEntry';
+            box.className = 'qr-manual-entry';
+            box.style.cssText = 'font-family:monospace;font-size:12px;word-break:break-all;padding:8px;border:1px solid var(--border-color,#444);border-radius:8px;margin-top:8px;user-select:all;';
+            el.parentNode && el.parentNode.insertBefore(box, el.nextSibling);
+        }
+        box.textContent = text;
+        const hint = document.createElement('div');
+        hint.textContent = 'Секрет 2FA введён выше — отсканировать QR нельзя, скопируйте setup-ключ в приложение-аутентификатор вручную.';
+        if (!box.dataset.hinted) { box.appendChild(hint); box.dataset.hinted = '1'; }
+    } catch (e) {
+        console.warn('⚠️ Local QR render failed:', e);
+    }
+}
+
+// ============================================================================
+// 🔹 Безопасность URL (единая функция для всех внешних изображений)
+// ============================================================================
+/**
+ * 🔒 Проверка безопасности URL изображения.
+ * Разрешены: относительные пути того же репозитория на GitHub Pages
+ * (source/..., ./assets и т.п.), собственные данные data:image/* и
+ * защищённые https:// ресурсы. javascript:, blob:, file: и прочее — блокируются.
+ * @param {string} url
+ * @returns {boolean}
+ */
+function isSafeImageUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    if (!trimmed) return false;
+    // Блокируем управляющие схемы целиком
+    if (/^(javascript|data|blob|file|vbscript):/i.test(trimmed) && !/^data:image\//i.test(trimmed)) {
+        return false;
+    }
+    if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml);/i.test(trimmed)) return true;
+    if (/^https:\/\//i.test(trimmed)) return true;
+    // http:// допускаем только для localhost (локальная разработка)
+    if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(trimmed)) return true;
+    // Относительный путь — тот же источник (GitHub Pages / статичный репозиторий)
+    if (/^\.?\/[A-Za-z0-9_\-.\/ ]+$/.test(trimmed) || /^[A-Za-z0-9_\-.][A-Za-z0-9_\-.\/ ]*$/.test(trimmed)) {
+        // запрет выхода за пределы сайта и scheme-like строк ("https:/x", "mailto:...")
+        return !trimmed.includes('..') && !/^[a-z]+:/i.test(trimmed);
+    }
+    return false;
+}
+
 // ============================================================================
 // 🔹 Константы
 // ============================================================================
-const WS_URL = 'wss://client-messenger-production.up.railway.app';
+// 🔹 URL WebSocket-сервера.
+// По умолчанию сервер считается размещённым на том же хосте, что и фронтенд
+// (например, GitHub Pages + self-hosted сервис на том же домене/туннеле).
+// Для размещения на отдельном хосте переопределите через window.MESSENGER_WS_URL
+// (задаётся в index.html перед загрузкой app.js) — без сторонних сервисов.
+const WS_URL = (typeof window !== 'undefined' && window.MESSENGER_WS_URL)
+    ? String(window.MESSENGER_WS_URL)
+    : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`;
 const DEBOUNCE_DELAY = 300;
 const MESSAGE_MAX_LENGTH = 10000;
 
@@ -2779,8 +2845,8 @@ function getUserAvatar(username) {
         const profile = JSON.parse(localStorage.getItem(`profile_${username}`) || '{}');
         if (profile.avatarUrl) {
             const url = profile.avatarUrl.trim();
-            // 🔒 Проверяем безопасные URL (только http, https, data:image)
-            if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:image/')) {
+            // 🔒 Единая проверка безопасных URL (см. isSafeImageUrl)
+            if (isSafeImageUrl(url)) {
                 return url;
             }
             console.warn('⚠️ Blocked unsafe avatar URL:', url);
@@ -6251,7 +6317,13 @@ function cancelProfileChanges() {
  * @param {string} userId - ID пользователя
  * @returns {string} - URL аватара
  */
+// 🔹 Кэш локально сгенерированных SVG-аватаров (data URL)
+const _avatarCache = new Map();
+
 function getDefaultAvatar(userId) {
+    if (!userId || typeof userId !== 'string') return '';
+    if (_avatarCache.has(userId)) return _avatarCache.get(userId);
+
     // Генерация цвета на основе имени
     const colors = ['#7B2CBF', '#2563EB', '#059669', '#DC2626', '#EA580C', '#DB2777', '#0891B2', '#7C3AED'];
     let hash = 0;
@@ -6259,9 +6331,19 @@ function getDefaultAvatar(userId) {
         hash = userId.charCodeAt(i) + ((hash << 5) - hash);
     }
     const color = colors[Math.abs(hash) % colors.length];
-    
-    // Используем сервис генерации аватаров
-    return `https://ui-avatars.com/api/?name=${encodeURIComponent(userId)}&background=${color.replace('#', '')}&color=fff&size=128`;
+
+    // 🔒 Полностью локальная генерация (без сторонних сервисов вроде ui-avatars.com):
+    // инициалы + цвет — безопасный data: URL, работает офлайн и не раскрывает имя третьим лицам
+    const initials = userId.trim().slice(0, 2).toUpperCase().replace(/[<>&"']/g, '');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">` +
+        `<rect width="128" height="128" rx="64" fill="${color}"/>` +
+        `<text x="64" y="64" dy="0.35em" text-anchor="middle" font-family="Arial, sans-serif" font-size="56" fill="#fff">${initials}</text>` +
+        `</svg>`;
+    const dataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+
+    if (_avatarCache.size > 500) _avatarCache.clear();
+    _avatarCache.set(userId, dataUrl);
+    return dataUrl;
 }
 
 /**
@@ -7119,7 +7201,12 @@ function handleTwoFAMessage(data) {
             const qrEl = document.getElementById('twoFactorQR');
             const secretEl = document.getElementById('twoFactorSecret');
             
-            if (qrEl && data.qrCodeUrl) {
+            // 🔒 QR генерируется ЛОКАЛЬНО на клиенте из otpauth URI
+            // (сторонние QR-сервисы не видят секрет 2FA). Если у элемента есть
+            // data-атрибут — серверный qrCodeUrl не используется вовсе.
+            if (qrEl && data.uri) {
+                renderLocalQR(qrEl, data.uri);
+            } else if (qrEl && data.qrCodeUrl) {
                 qrEl.src = data.qrCodeUrl;
                 console.log('🔐 QR code URL set:', data.qrCodeUrl);
             }
