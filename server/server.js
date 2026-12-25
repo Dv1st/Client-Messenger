@@ -76,14 +76,34 @@ const CSP_HEADERS = {
     'Expires': '0'
 };
 
+// 🔒 Whitelist origin'ов. Звёздочка поддерживается только как ЕДИНСТВЕННЫЙ
+// символ subdomain'а (https://*.github.io), остальная часть экранируется —
+// иначе '.' трактовался бы как regex-wildcard и пропускал поддомены-обманки.
 const ALLOWED_ORIGINS = [
     'http://localhost:8000',
     'http://localhost:3000',
     'http://localhost:5500',
-    'https://dv1st.github.io',
-    'https://client-messenger-production.up.railway.app',
-    'https://*.github.io'
+    'https://*.github.io' // любой GitHub Pages репозиторий (фронтенд статичен)
 ];
+
+// 🔒 Строгий логин: только буквы/цифры/подчёркивание (без пробелов и спецсимволов)
+const USERNAME_REGEX = /^[A-Za-z0-9_]{3,20}$/;
+
+/**
+ * Constant-time сравнение строк (защита от timing-атак на хеши паролей/коды)
+ */
+function safeEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a);
+    const bufB = Buffer.from(b);
+    if (bufA.length !== bufB.length) {
+        // Всё равно выполняем сравнение фиксированной длины, чтобы не
+        // раскрывать длину через время выполнения
+        crypto.timingSafeEqual(bufA, Buffer.alloc(bufA.length));
+        return false;
+    }
+    return crypto.timingSafeEqual(bufA, bufB);
+}
 
 // 🔒 Разрешённые MIME-типы для файлов
 const ALLOWED_MIME_TYPES = new Set([
@@ -291,6 +311,45 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    // 🔹 Статическая раздача фронтенда (репозиторий поднят как единый сервис).
+    // Это позволяет запустить весь мессенджер (Pages-файлы + WS API) одним процессом
+    // Node.js на любом хостинге/контейнере в вашей инфраструктуре — без сторонних сервисов.
+    if (req.method === 'GET') {
+        const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+        const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+        // 🔒 Защита от path traversal: нормализуем и проверяем prefix
+        const root = path.resolve(__dirname, '..');
+        const filePath = path.resolve(root, rel);
+        if (filePath.startsWith(root + path.sep) || filePath === path.join(root, 'index.html')) {
+            try {
+                if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+                    const ext = path.extname(filePath).toLowerCase();
+                    const mime = {
+                        '.html': 'text/html; charset=utf-8',
+                        '.js': 'application/javascript; charset=utf-8',
+                        '.css': 'text/css; charset=utf-8',
+                        '.svg': 'image/svg+xml',
+                        '.png': 'image/png',
+                        '.jpg': 'image/jpeg',
+                        '.jpeg': 'image/jpeg',
+                        '.mp3': 'audio/mpeg',
+                        '.json': 'application/json'
+                    }[ext] || 'application/octet-stream';
+                    // Не отдаём наружу служебные файлы сервера
+                    const forbidden = ['/server/', '\\server\\', 'package-lock.json', '.env'];
+                    if (forbidden.some(f => rel.includes(f))) {
+                        res.writeHead(403); res.end('Forbidden'); return;
+                    }
+                    res.writeHead(200, { 'Content-Type': mime, 'X-Content-Type-Options': 'nosniff' });
+                    fs.createReadStream(filePath).pipe(res);
+                    return;
+                }
+            } catch (e) {
+                console.error('Static file error:', e);
+            }
+        }
+    }
+
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
 });
@@ -305,18 +364,23 @@ const server = http.createServer((req, res) => {
  * @returns {boolean} - Разрешён ли origin
  */
 function isOriginAllowed(origin) {
-    if (!origin) return false;
-    
+    if (!origin || typeof origin !== 'string') return false;
+
     for (const allowed of ALLOWED_ORIGINS) {
-        if (allowed.includes('*')) {
-            // Wildcard проверка: https://*.github.io → https://dv1st.github.io
-            const pattern = allowed.replace('.', '\\.').replace('*', '[^.]+');
-            const regex = new RegExp(`^${pattern}$`);
-            if (regex.test(origin)) {
-                return true;
+        if (allowed === origin) return true;
+
+        if (allowed.startsWith('https://*.')) {
+            // Безопасный wildcard: заменяется ТОЛЬКО subdomain, схема и домен
+            // проверяются буквально (без regex-экранирования — обход через
+            // спецсимволы в hostname невозможен).
+            const suffix = allowed.slice('https://*.'.length); // напр. 'github.io'
+            if (origin.startsWith('https://') && origin.endsWith('.' + suffix)) {
+                const sub = origin.slice('https://'.length, -(suffix.length + 1));
+                // Поддомен: только валидные DNS-метки, без '/', ':' и пустых частей
+                if (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i.test(sub)) {
+                    return true;
+                }
             }
-        } else if (allowed === origin) {
-            return true;
         }
     }
     return false;
@@ -324,13 +388,21 @@ function isOriginAllowed(origin) {
 
 const wss = new WebSocket.Server({
     server,
+    // 🔒 Ограничение размера входящего фрейма (защита от OOM-атак)
+    maxPayload: 2 * 1024 * 1024, // 2 MiB
     verifyClient: (info, callback) => {
         const origin = info.origin || info.req.headers.origin;
-        // 🔒 В production проверяем origin (можно отключить для отладки)
-        const DEBUG_DISABLE_CORS = false; // Установить true для отладки
-        if (process.env.NODE_ENV === 'production' && !DEBUG_DISABLE_CORS && !isOriginAllowed(origin)) {
-            console.warn(`🚫 Blocked origin: ${origin}`);
-            return callback(false, 403);
+        // 🔒 В production проверяем origin. В dev (NODE_ENV !== 'production')
+        // разрешаем localhost — GitHub Pages всё равно проходит по whitelist.
+        const isProduction = process.env.NODE_ENV === 'production';
+        if (!isOriginAllowed(origin)) {
+            // В dev-режиме допускаем подключения без Origin / с localhost
+            // (curl, локальные тесты), но НЕ произвольные внешние сайты.
+            const isLocalhost = origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+            if (isProduction || (origin && !isLocalhost)) {
+                console.warn(`🚫 Blocked origin: ${origin}`);
+                return callback(false, 403);
+            }
         }
         callback(true);
     }
@@ -339,6 +411,10 @@ const wss = new WebSocket.Server({
 // ============================================================================
 // 🔒 Rate Limiting
 // ============================================================================
+// 🔒 Отдельный, более строгий лимит для попыток входа/регистрации
+const AUTH_RATE_LIMIT_MAX = Number(process.env.AUTH_RATE_LIMIT_MAX || 8);
+const loginAttemptsMap = new Map(); // ip → { count, resetTime }
+
 function checkRateLimit(ip) {
     const now = Date.now();
     const record = rateLimitMap.get(ip);
@@ -349,6 +425,25 @@ function checkRateLimit(ip) {
     }
 
     if (record.count >= RATE_LIMIT_MAX) return false;
+    record.count++;
+    return true;
+}
+
+/**
+ * Проверка лимита попыток авторизации (защита от перебора паролей)
+ * @param {string} ip
+ * @returns {boolean} true — попытка разрешена
+ */
+function checkAuthRateLimit(ip) {
+    const now = Date.now();
+    const record = loginAttemptsMap.get(ip);
+
+    if (!record || now > record.resetTime) {
+        loginAttemptsMap.set(ip, { count: 1, resetTime: now + RATE_LIMIT_WINDOW });
+        return true;
+    }
+
+    if (record.count >= AUTH_RATE_LIMIT_MAX) return false;
     record.count++;
     return true;
 }
@@ -395,7 +490,20 @@ function broadcastUserList() {
 // 🔐 Криптография
 // ============================================================================
 function hashPassword(password, salt) {
+    // ⚡ Синхронная версия — только для холодных путей. В логине/регистрации
+    // используется asyncHashPassword, чтобы не блокировать event loop.
     return crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+}
+
+/**
+ * 🔐 Асинхронное хеширование пароля (PBKDF2-SHA512, 100k итераций).
+ */
+function asyncHashPassword(password, salt) {
+    return new Promise((resolve, reject) => {
+        crypto.pbkdf2(password, salt, 100000, 64, 'sha512', (err, derived) => {
+            if (err) reject(err); else resolve(derived.toString('hex'));
+        });
+    });
 }
 
 function generateSalt() {
@@ -473,7 +581,8 @@ function verifyTOTP(secret, token) {
     for (let i = -TOTP_WINDOW; i <= TOTP_WINDOW; i++) {
         const checkTime = now + (i * TOTP_PERIOD * 1000);
         const expectedCode = generateTOTPCode(secret, checkTime);
-        if (expectedCode === cleanToken) return true;
+        // 🔒 Constant-time сравнение (защита от timing-атак на 6-значный код)
+        if (safeEqual(expectedCode, cleanToken)) return true;
     }
     
     return false;
@@ -504,7 +613,12 @@ function verifyBackupCode(encryptedCodes, token) {
     try {
         const codes = JSON.parse(encryptedCodes);
         const cleanToken = token.replace(/\s/g, '').toLowerCase();
-        return codes.includes(cleanToken);
+        // 🔒 Перебор всех кодов с constant-time сравнением (без раннего выхода)
+        let found = false;
+        for (const c of codes) {
+            if (safeEqual(c, cleanToken)) found = true;
+        }
+        return found;
     } catch (e) {
         return false;
     }
@@ -520,7 +634,7 @@ function removeBackupCode(encryptedCodes, token) {
     try {
         const codes = JSON.parse(encryptedCodes);
         const cleanToken = token.replace(/\s/g, '').toLowerCase();
-        const newCodes = codes.filter(c => c !== cleanToken);
+        const newCodes = codes.filter(c => !safeEqual(c, cleanToken));
         return JSON.stringify(newCodes);
     } catch (e) {
         return encryptedCodes;
@@ -593,9 +707,11 @@ function generateQRCodeSVG(username, secret) {
     const issuer = 'ClientMessenger';
     const uri = `otpauth://totp/${encodeURIComponent(username)}?secret=${secret}&issuer=${encodeURIComponent(issuer)}`;
     
-    // Простая генерация QR кода (используем внешний сервис для надежности)
-    // В production лучше использовать библиотеку типа 'qrcode'
-    return `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(uri)}`;
+    // 🔒 Локальная генерация QR без внешних сервисов (api.qrserver.com раскрывал бы
+    // otpauth:// URI с секретом 2FA третьей стороне). Возвращаем пустую строку:
+    // клиент строит QR сам из otpauth URI (локально, например через qrcode-generator),
+    // либо пользователь вводит secret вручную.
+    return '';
 }
 
 // ============================================================================
@@ -603,6 +719,14 @@ function generateQRCodeSVG(username, secret) {
 // ============================================================================
 function cleanupSessions() {
     const now = Date.now();
+
+    // 🔒 Очистка устаревших записей rate-limit (защита от утечки памяти)
+    for (const [ip, record] of rateLimitMap.entries()) {
+        if (now > record.resetTime) rateLimitMap.delete(ip);
+    }
+    for (const [ip, record] of loginAttemptsMap.entries()) {
+        if (now > record.resetTime) loginAttemptsMap.delete(ip);
+    }
 
     // Истёкшие сессии
     for (const [tokenId, session] of sessions.entries()) {
@@ -643,7 +767,7 @@ setInterval(cleanupSessions, 5 * 60 * 1000);
 // 🔐 Авторизация
 // ============================================================================
 async function handleRegister(ws, { username, password }, clientIp) {
-    if (!checkRateLimit(clientIp)) {
+    if (!checkRateLimit(clientIp) || !checkAuthRateLimit(clientIp)) {
         return ws.send(JSON.stringify({ type: 'register_error', message: 'Слишком много попыток. Подождите.' }));
     }
 
@@ -662,7 +786,7 @@ async function handleRegister(ws, { username, password }, clientIp) {
         return ws.send(JSON.stringify({ type: 'register_error', message: 'Пароль: 8-100 символов' }));
     }
 
-    if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+    if (!USERNAME_REGEX.test(username)) {
         console.log(`🚫 Register rejected - invalid username format: ${username}`);
         return ws.send(JSON.stringify({ type: 'register_error', message: 'Имя: только латиница, цифры, _' }));
     }
@@ -677,7 +801,7 @@ async function handleRegister(ws, { username, password }, clientIp) {
     // Создание пользователя
     try {
         const salt = generateSalt();
-        const passwordHash = hashPassword(password, salt);
+        const passwordHash = await asyncHashPassword(password, salt);
 
 
         const userData = {
@@ -755,8 +879,8 @@ async function handleRegister(ws, { username, password }, clientIp) {
     }
 }
 
-function handleLogin(ws, { username, password }, clientIp) {
-    if (!checkRateLimit(clientIp)) {
+async function handleLogin(ws, { username, password }, clientIp) {
+    if (!checkRateLimit(clientIp) || !checkAuthRateLimit(clientIp)) {
         return ws.send(JSON.stringify({ type: 'login_error', message: 'Слишком много попыток. Подождите.' }));
     }
 
@@ -775,13 +899,10 @@ function handleLogin(ws, { username, password }, clientIp) {
 
     try {
         const salt = user.salt;
-        const passwordHash = hashPassword(password, salt);
-        
-        // 🔐 Отладка: проверяем salt и хеши
-        console.log(`🔍 Login debug for ${username}:`);
-        console.log(`   Hashes match: ${passwordHash === user.passwordHash}`);
-        
-        if (passwordHash !== user.passwordHash) {
+        const passwordHash = await asyncHashPassword(password, salt);
+
+        // 🔒 Constant-time сравнение хешей (защита от timing-атак)
+        if (!safeEqual(passwordHash, user.passwordHash)) {
             console.log(`🚫 Wrong password: ${username} from ${clientIp}`);
             return ws.send(JSON.stringify({ type: 'login_error', message: 'Неверный логин или пароль' }));
         }
@@ -946,7 +1067,7 @@ function handleAutoLogin(ws, { username, token, deviceId }, clientIp) {
  * 🔒 Верификация 2FA при входе
  */
 function handleLogin2FA(ws, { username, token, deviceId, twoFactorToken, useBackupCode }, clientIp) {
-    if (!checkRateLimit(clientIp)) {
+    if (!checkRateLimit(clientIp) || !checkAuthRateLimit(clientIp)) {
         return ws.send(JSON.stringify({ type: 'login_error', message: 'Слишком много попыток. Подождите.' }));
     }
 
@@ -2464,7 +2585,7 @@ wss.on('connection', (ws, req) => {
                     ws.send(JSON.stringify({ type: 'register_error', message: 'Ошибка при регистрации' }));
                 });
                 break;
-            case 'login': handleLogin(ws, data, clientIp); break;
+            case 'login': handleLogin(ws, data, clientIp).catch(err => console.error('❌ Login error:', err)); break;
             case 'login_2fa': handleLogin2FA(ws, data, clientIp); break;
             case 'auto_login': handleAutoLogin(ws, data, clientIp); break;
             case 'logout':
@@ -2638,7 +2759,7 @@ async function startServer() {
             console.log(`🔗 WebSocket: ws://localhost:${PORT}`);
             console.log(`🔒 Session timeout: ${SESSION_TIMEOUT / 60000} min`);
             console.log(`🔒 Rate limit: ${RATE_LIMIT_MAX} req/${RATE_LIMIT_WINDOW / 1000}s`);
-            console.log(`💾 Database: PostgreSQL (Railway)`);
+            console.log('💾 Database: PostgreSQL');
             console.log(`\n⚠️  Production: Use WSS and configure allowedOrigins!\n`);
         });
     } catch (err) {

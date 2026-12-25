@@ -1,5 +1,5 @@
 /**
- * PostgreSQL подключение для Railway
+ * PostgreSQL подключение (любой self-hosted / managed сервер, совместимый с GitHub-инфраструктурой)
  * @see https://docs.railway.app/databases/postgresql
  * 
  * 🔒 SECURITY: Все запросы параметризованы для защиты от SQL-инъекций
@@ -18,10 +18,12 @@ const pool = new Pool({
   max: 20, // Ограничение количества соединений
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 2000,
-  // SSL конфигурация для Railway (требуется для всех подключений)
-  ssl: {
-    rejectUnauthorized: false
-  }
+  // 🔒 SSL обязателен для всех managed PostgreSQL (Neon/Supabase/Railway/自建).
+  // rejectUnauthorized:false позволял MITM перехватить весь трафик с паролями —
+  // теперь сертификат CA проверяется строго (отключается только явным env-флагом для dev).
+  ssl: process.env.DB_SSL_STRICT === 'false'
+    ? { rejectUnauthorized: false }
+    : { rejectUnauthorized: true }
 });
 
 // Обработка ошибок пула
